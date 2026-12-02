@@ -19,26 +19,26 @@ def run_stroop_task(exp, config):
     stroopPath = os.path.join(stroopDir, f"{datetime_str}_stroopTrials.csv")
     
     # Window setup
-    win = visual.Window(fullscr=True, color='grey', units='norm',screen=1)
+    win = visual.Window(fullscr=True, color='grey', units='norm',screen=0)
     fixation = visual.TextStim(win, text='+', color='black', height=0.2, pos=(0, 0))
     stimulus = visual.TextStim(win, text='', color='black', height=0.25, pos=(0, 0))
     buttons = {
-        'red': visual.TextBox2(win, text='RED', color='black', letterHeight=0.08, pos=(-0.6, -0.5), size=(0.3, 0.3),borderColor='black',alignment='center'),
-        'green': visual.TextBox2(win, text='GREEN', color='black', letterHeight=0.08, pos=(-0.20, -0.5), size=(0.3, 0.3),borderColor='black',alignment='center'),
-        'blue': visual.TextBox2(win, text='BLUE', color='black', letterHeight=0.08, pos=(0.20, -0.5), size=(0.3, 0.3),borderColor='black',alignment='center'),
-        'yellow': visual.TextBox2(win, text='YELLOW', color='black', letterHeight=0.08, pos=(0.6, -0.5), size=(0.3, 0.3),borderColor='black', alignment='center'),
+        'red': visual.TextBox2(win, text='RED', color='black', letterHeight=0.08, pos=(-0.6, -0.5), size=(0.35, 0.3),borderColor='black',alignment='center'),
+        'green': visual.TextBox2(win, text='GREEN', color='black', letterHeight=0.08, pos=(-0.20, -0.5), size=(0.35, 0.3),borderColor='black',alignment='center'),
+        'blue': visual.TextBox2(win, text='BLUE', color='black', letterHeight=0.08, pos=(0.20, -0.5), size=(0.35, 0.3),borderColor='black',alignment='center'),
+        'yellow': visual.TextBox2(win, text='YELLOW', color='black', letterHeight=0.08, pos=(0.6, -0.5), size=(0.35, 0.3),borderColor='black', alignment='center'),
     }
     # Calculate number of trials per condition
-    num_incongruent_trials = int(config['num_trials'] * config['ratio_incongruent'])
-    num_congruent_trials = config['num_trials'] - num_incongruent_trials
+    num_incongruent_trials = int(15)
+    num_congruent_trials = num_incongruent_trials
  
     # Generate trials with equal number of congruent and incongruent stimuli
     words = ['RED', 'GREEN', 'BLUE', "YELLOW"]
     colors = ['red', 'green', 'blue','yellow']
-    key_mapping = {'red': ['r', '4','a'], 
-                   'green': ['g','3','s'], 
-                   'blue': ['b', '2', 'd'], 
-                   'yellow': ['y', '1', 'f']}
+    key_mapping = {'red': ['r', '1','a'], 
+                   'green': ['g','2','s'], 
+                   'blue': ['b', '3', 'd'], 
+                   'yellow': ['y', '4', 'f']}
     # Build a reverse mapping to quickly lookup the color from a key press
     reverse_mapping = {k: color for color, keys in key_mapping.items() for k in keys}
     all_keys = [key for keys in key_mapping.values() for key in keys]
@@ -75,6 +75,7 @@ def run_stroop_task(exp, config):
 
         score = 0
         for idx, trial in enumerate(trials):
+            event_label = 'cue_congruent' if trial['congruent'] else 'cue_incongruent'
             # Start fixation
             fixation.autoDraw = True
             win.flip()
@@ -92,15 +93,9 @@ def run_stroop_task(exp, config):
             fixation.autoDraw = False
             win.flip()
             trialClock = core.MonotonicClock()  # track exact stimulus (cue) time
-            # if exp.trigger_stim: exp.stim_task.start()
-            
-            # Push trigger code to DAQ
-            if exp.send_trigger_codes:
-                trigger_code = 'cue_congruent' if trial['congruent'] else 'cue_incongruent'
-                exp.send_trigger(trigger_code)
 
-        
-            event_label = 'cue_congruent' if trial['congruent'] else 'cue_incongruent'
+            # Push trigger code to DAQ
+            if exp.send_trigger_codes: exp.send_trigger(event_label)
             exp.log_event(event_label)
 
             # Wait for response
@@ -112,10 +107,10 @@ def run_stroop_task(exp, config):
             correct = response == trial['color']
             
             if correct:
-                if exp.send_trigger_codes: exp.send_trigger('response_correct') # send trigger code for response
+                if exp.send_trigger_codes: exp.send_trigger('response_correct') 
                 exp.log_event('response_correct') # LSL event
                 if exp.trigger_stim: 
-                    exp.stim_task.start()
+                    if exp.send_trigger_codes: exp.send_trigger('stim_on')
                     exp.log_event(f"stim_{exp.condition}") # LSL event
                 exp.correct_sound.stop()  # Stop the sound if it was playing
                 exp.correct_sound.play()
@@ -149,8 +144,6 @@ def run_stroop_task(exp, config):
             remaining_time =  (rt + config['poststim_dur']) - trialClock.getTime()
             if remaining_time > 0:
                 core.wait(remaining_time)
-            if exp.trigger_stim:
-                exp.stim_task.stop()
             
             
         visual.TextStim(win, text=f"End of task.\n\n Score: {score}", color="white", height=0.1, pos=(0, 0)).draw()
@@ -163,9 +156,9 @@ def get_default_config():
     return {
         "experiment": "SCWT",
         "datetime": datetime.datetime.today(),
-        "num_trials": 20,   # Number of trials in the experiment
+        "num_trials": 30,   # Number of trials in the experiment
         "ratio_incongruent": 0.5,   # Ratio of incongruent trials to total trials
-        "baseline_dur": 2.0,    # Duration of fixation before Stroop cue
+        "baseline_dur": 1.0,    # Duration of fixation before Stroop cue
         "poststim_dur": 3.0,     # Duration of fixation after response
         "stim_dur": 0.5,    # stimulation train duration
     }
@@ -191,14 +184,7 @@ if __name__ == '__main__':
         "trigger_stim": False,
         "num_trials": 10,
     })
-    # trigger_codes = {
-#     'fixation_start': 1, # 2 on MSI
-#     'cue_congruent': 2, # 4 on MSI
-#     'cue_incongruent': 3, # 6 on MSI
-#     'response_correct': 4, # 8 on MSI
-#     'response_incorrect': 5, # 10 on MSI
-#     'stim_on': 6, #12 on MSI               ###############ADD taVNS/sham####
-#     'stim_off': 7,
+    
     
     # Initialize the experiment with configuration
     exp = Experiment(config)
@@ -209,6 +195,10 @@ if __name__ == '__main__':
     print("Starting stroop task...")
     try:
         run_stroop_task(exp, config)
+    except KeyboardInterrupt:
+        print("\nTask interrupted by user (Ctrl+C).")
+        exp.stop_threads()
+        exp.cleanup()
     except Exception as e:
         print("An error occurred during the task:", e)
         exp.stop_threads()

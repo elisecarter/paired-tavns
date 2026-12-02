@@ -3,8 +3,6 @@ from psychopy import core, sound, prefs
 import nidaqmx
 from nidaqmx import stream_readers, constants
 from nidaqmx.constants import AcquisitionType, FrequencyUnits, LineGrouping
-from pupil_labs.realtime_api.simple import Device
-from pylsl import StreamInfo, StreamOutlet, StreamInlet, resolve_byprop, cf_string  
 import datetime
 import numpy as np
 import pandas as pd
@@ -14,6 +12,7 @@ import time
 import json
 import itertools
 import csv
+from Trigger_test import setByte, send_stim_train
 
 class DataCollector:
     """
@@ -34,6 +33,7 @@ class DataCollector:
 
 class StreamRecorder:
     def __init__(self, stream_info, file_path, data_collector):
+        from pylsl import StreamInfo, StreamOutlet, StreamInlet, resolve_byprop, cf_string
         self.stream_info = stream_info
         self.file_path = file_path
         self.data_collector = data_collector
@@ -89,6 +89,7 @@ class StreamRecorder:
         print(f"Closed stream and file for {self.stream_info.name()}")
 
 def record_lsl_stream(prop, value, file_path, data_collector):
+    from pylsl import StreamInfo, StreamOutlet, StreamInlet, resolve_byprop, cf_string  
     print(f"Looking for LSL stream with {prop}='{value}'...")
     streams = resolve_byprop(prop, value, timeout=5)
     if not streams:
@@ -103,57 +104,58 @@ def record_lsl_stream(prop, value, file_path, data_collector):
     
     recorder.close()
 
-def initialize_stimulation_task(device, stim_freq, onTime):
-    counter_channel = f'{device}/ctr0'
-    pulse_width = 10e-6  # Pulse width in seconds (10 microseconds)
-    pulse_no = int(stim_freq * onTime)  # Number of pulses in the train for onTime duration
-    duty_cycle = pulse_width * stim_freq  # Duty cycle to achieve 10 microseconds high
-    stim_task = nidaqmx.Task()
-    stim_task.co_channels.add_co_pulse_chan_freq(
-        counter_channel,
-        units=FrequencyUnits.HZ,
-        freq=stim_freq,
-        duty_cycle=duty_cycle
-    )
-    stim_task.timing.cfg_implicit_timing(
-        sample_mode=AcquisitionType.FINITE,
-        samps_per_chan=pulse_no
-    )
+# def initialize_stimulation_task(device, stim_freq, onTime):
+#     counter_channel = f'{device}/ctr0'
+#     pulse_width = 10e-6  # Pulse width in seconds (10 microseconds)
+#     pulse_no = int(stim_freq * onTime)  # Number of pulses in the train for onTime duration
+#     duty_cycle = pulse_width * stim_freq  # Duty cycle to achieve 10 microseconds high
+#     stim_task = nidaqmx.Task()
+#     stim_task.co_channels.add_co_pulse_chan_freq(
+#         counter_channel,
+#         units=FrequencyUnits.HZ,
+#         freq=stim_freq,
+#         duty_cycle=duty_cycle
+#     )
+#     stim_task.timing.cfg_implicit_timing(
+#         sample_mode=AcquisitionType.FINITE,
+#         samps_per_chan=pulse_no
+#     )
 
-    return stim_task
+#     return stim_task
 
-def trigger_codes_to_bool_list(trigger_codes):
-    """
-    Converts each trigger code to a boolean list.
-    """
-    for key, value in trigger_codes.items():
-        trigger_codes[key] = [(value >> bit) & 1 == 1 for bit in range(3)]  # Assuming 3 bits for the trigger codes
+# def trigger_codes_to_bool_list(trigger_codes):
+#     """
+#     Converts each trigger code to a boolean list.
+#     """
+#     for key, value in trigger_codes.items():
+#         trigger_codes[key] = [(value >> bit) & 1 == 1 for bit in range(3)]  # Assuming 3 bits for the trigger codes
     
-    return trigger_codes
+#     return trigger_codes
 
-def initialize_trigger_code_task(device, trigger_codes):
-    """ Initialize the digital output task for trigger codes """
-    # Convert trigger codes to boolean lists
-    trigger_codes_bool = trigger_codes_to_bool_list(trigger_codes)
+# def initialize_trigger_code_task(device, trigger_codes):
+#     """ Initialize the digital output task for trigger codes """
+#     # Convert trigger codes to boolean lists
+#     trigger_codes_bool = trigger_codes_to_bool_list(trigger_codes)
 
-    # Create a digital output task
-    code_output_task = nidaqmx.Task()
-    code_output_task.do_channels.add_do_chan(
-        f"{device}/port1/line1:3", 
-        line_grouping=LineGrouping.CHAN_PER_LINE)
+#     # Create a digital output task
+#     code_output_task = nidaqmx.Task()
+#     code_output_task.do_channels.add_do_chan(
+#         f"{device}/port1/line1:3", 
+#         line_grouping=LineGrouping.CHAN_PER_LINE)
     
-    return code_output_task, trigger_codes_bool
+#     return code_output_task, trigger_codes_bool
 
-def write_trigger_code(task, bool_list, duration, num_bits=3):
+def write_trigger_code(port, value, duration):
     """
     Write a trigger code to the digital output task (NON-BLOCKING)
     """
     def code_thread():
-        task.write(bool_list, auto_start=True)
+        setByte(port,value)
         time.sleep(duration)
-        task.write([False] * num_bits, auto_start=True)
+        setByte(port,0)
     
     threading.Thread(target=code_thread).start()
+
 
 def initialize_rec_task(device, rec_f, num_channels, frames_per_buffer, ni_daq_outlet):
     ai_task = nidaqmx.Task()
@@ -198,6 +200,7 @@ def initialize_rec_task(device, rec_f, num_channels, frames_per_buffer, ni_daq_o
     return ai_task
 
 def setup_lsl_outlets():
+    from pylsl import StreamInfo, StreamOutlet, StreamInlet, resolve_byprop, cf_string  
     """ Set up LSL streams for event timestamps """
     # event markers outlet
     event_info = StreamInfo(
@@ -248,12 +251,12 @@ def _to_host_time(timestamps, inlet):
 
 # ---- DIRECT MODE: Pupil via Pupil Labs Realtime API ----
 def receive_pupil_direct(neon, data_collector, host="127.0.0.1", port=8080):
+    
     """
     Subscribe to Pupil Labs realtime API and append diameter samples to data_collector.pupil_data
     Schema matches LSL path: {'Timestamp', 'Pupil_Diameter', 'LSL_TimeCorrection'}
     """ 
     # Example skeleton; fill with your exact API calls (device.gaze() or device.pupil())
-    from pupil_labs.realtime_api.simple import Device
     try:
         while data_collector.running:
             data = neon.receive_gaze_datum(timeout_seconds=1.0)
@@ -414,8 +417,8 @@ class Experiment:
         self.datetime = config.get("datetime", datetime.datetime.today())
         self.condition = config.get("condition", "test")
         self.trigger_stim = config.get("trigger_stim", False)
-        self.send_trigger_codes = config.get("send_trigger_codes", False)
-        self.trigger_codes = config.get("trigger_codes", {})
+        self.send_trigger_codes = config.get("send_trigger_codes", True)
+        # self.trigger_codes = config.get("trigger_codes", {})
         self.record_pupil = config.get("record_pupil", False)
         self.record_bitalino = config.get("record_bitalino", False)
         # Accept either 'LSL' or 'lsl' or 'direct' (normalize to upper for comparison)
@@ -431,11 +434,22 @@ class Experiment:
         self.data_dir = None # Will be set in setup_data_streams
         self.correct_sound = sound.Sound(os.path.join(os.path.dirname(os.path.realpath(__file__)), "correctresponse.wav"))
         self.incorrect_sound = sound.Sound(os.path.join(os.path.dirname(os.path.realpath(__file__)), "wrongresponse.wav"))
-        self.trigger_code_task = None
+        # self.trigger_code_task = initialize_trigger_code_task('Dev1', self.trigger_codes)[0] if self.send_trigger_codes else None
+        
+        self.lpt1 = 0xE030
+        self.trigger_codes = {
+            'fixation_start': 2, # 2 on MSI
+            'cue_congruent': 4, # 4 on MSI
+            'cue_incongruent': 6, # 6 on MSI
+            'response_correct': 8, # 8 on MSI
+            'response_incorrect': 10, # 10 on MSI
+            'stim_on': 12 #12 on MSI               ###############ADD taVNS/sham####
+            }
 
     def setup_data_streams(self):
         # Pupil: start Neon recording to LSL
         if self.record_pupil:
+            from pupil_labs.realtime_api.simple import Device
             print("Connecting to Pupil Labs device...")
             self.neon = Device(address=self.neon_ip, port=8080)
             self.recording_id = self.neon.recording_start()
@@ -462,7 +476,7 @@ class Experiment:
     def setup_stimulation_trigger(self):
         if self.trigger_stim:
             # Initialize stimulation task
-            self.stim_task= initialize_stimulation_task('Dev1', self.stim_freq, self.stim_dur)
+            # self.stim_task= initialize_stimulation_task('Dev1', self.stim_freq, self.stim_dur)
             print("Stimulation task initialized.")
         else:
             self.stim_task = None
@@ -479,15 +493,22 @@ class Experiment:
                     "Event": label,
                     "TimeCorrection": 0.0
             })
-        
+    
+
     def send_trigger(self, trigger_label, duration=0.1):
-        if self.trigger_code_task is not None:
-            # Get the trigger code for the specified label  
-            bool = self.trigger_codes[trigger_label]
-            write_trigger_code(self.trigger_code_task, bool, duration=duration)
-            print(f"Trigger code '{trigger_label}' sent.")
+        # if self.trigger_code_task is not None:
+        # Get the trigger code for the specified label  
+        
+        value = self.trigger_codes[trigger_label]
+
+        if trigger_label == 'stim_on':
+            send_stim_train(self.lpt1, self.stim_freq, self.stim_dur)
         else:
-            print("Trigger code task not initialized.")
+            write_trigger_code(self.lpt1, value, duration=duration)
+
+        print(f"Trigger code '{trigger_label}' sent: '{value}.")
+        # else:
+        #     print("Trigger code task not initialized.")
 
     def stop_threads(self):
         if self.threads is not None:
@@ -499,12 +520,6 @@ class Experiment:
         save_data(self.ID, self.datetime, self.data_collector, self.config)
 
     def cleanup(self):
-        if self.stim_task is not None:
-            self.stim_task.close()
-            print('Stim task successfully closed')
-        if self.trigger_code_task is not None:
-            self.trigger_code_task.close()
-            print('Trigger code task successfully closed')
         if self.neon is not None:
             self.neon.recording_stop_and_save()
             time.sleep(1)  # Give some time for the recording to save

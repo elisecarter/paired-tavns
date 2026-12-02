@@ -5,6 +5,9 @@ import time
 import datetime
 import keyboard  # if needed for additional functionality
 import experiment_utils
+from Trigger_test import send_stim_train
+import threading
+
 
 class Calibrator:
     """
@@ -13,12 +16,15 @@ class Calibrator:
     def __init__(self,outdir, conditions,frequency=30):
 
         # Create the stimulation task object from experiment_utils
-        stim_task = experiment_utils.initialize_stimulation_task('Dev1', frequency, 1)
-        self.stim_task = stim_task
         self.outdir = outdir
         self.conditions = conditions
         self.results = {}
+        self.lpt1 = 0xE030
+        self.freq = frequency
+    
+    
 
+    
     def send_calibration_pulses(self):
         """
         Send pulse trains continuously until the user interrupts with CTRL+C.
@@ -26,22 +32,18 @@ class Calibrator:
         print("Sending pulse trains. Press CTRL+C to stop.")
         try:
             while True:
-                self.stim_task.start()
-                self.stim_task.wait_until_done()
-                self.stim_task.stop()
-                time.sleep(1)
+                send_stim_train(self.lpt1, self.freq, duration=1)
+                time.sleep(2)
         except KeyboardInterrupt:
-            self.stim_task.stop()
             time.sleep(0.5)  # Give some time for the task to stop
+
 
     def send_single_pulse(self):
         """
-        Sends a single pulse.
+        Sends a single pulse train.
         """
         print("Sending single pulse.")
-        self.stim_task.start()
-        self.stim_task.wait_until_done()
-        self.stim_task.stop()
+        send_stim_train(self.lpt1, self.freq, duration=0.5)
 
     def calculate_current_values(self, threshold):
         """

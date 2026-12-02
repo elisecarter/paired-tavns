@@ -198,12 +198,24 @@ class SessionGUI(tk.Tk):
             return
         self.calib_freqs = calib_freqs
 
+        trigger_codes = {
+            'fixation_start': 2, # 2 on MSI
+            'cue_congruent': 4, # 4 on MSI
+            'cue_incongruent': 6, # 6 on MSI
+            'response_correct': 8, # 8 on MSI
+            'response_incorrect': 10, # 10 on MSI
+            'stim_on': 12, #12 on MSI               ###############ADD taVNS/sham####
+            'stim_off': 14
+            }
+
         cfg.update({
             "ID": pid,
             "session_dir": self.session_dir,
             "calibration_results": self.calibration_results,
             "date": self.date_str,
             "order": order,
+            "send_trigger_codes": True,
+            "trigger_codes": trigger_codes,
             "calibration_frequency": calib_freqs,
             "trigger_stim": self.trigger_stim_var.get(),
             "record_pupil": self.record_pupil_var.get(),
@@ -232,6 +244,7 @@ class SessionGUI(tk.Tk):
         new_freq = simpledialog.askstring("Calibration Frequency", "Enter new calibration frequency (Hz):")
 
         # Overwrite the calibration frequency selection and run calibration
+        # Here we simply run calibration with the new value.
         self.run_calibration([new_freq])
 
     def _build_selections_frame(self, cfg):
@@ -416,28 +429,27 @@ class SessionGUI(tk.Tk):
         else:
             condition = "unknown"
 
-        if self.block_idx < 0: # practice block: no stimulation
+        if self.block_idx < 0:
             txt = "Practice Block - TURN OFF STIMULATOR."
             self.condition = "practice"
             self.current_amplitude = 0.0
             self.stim_freq = 0
             self.percentage  = "0%"
             self.rating = 0
-        elif not cfg['trigger_stim']: # no stimulation
+        elif not cfg['trigger_stim']:
             txt = (f"Block {self.block_idx + 1}/{self.num_blocks} - "
                    f"Condition: {condition}")
             self.current_amplitude = 0.0
             self.stim_freq = 0
             self.percentage = "0%"
             self.rating = 0
-        else: # stimulation block
+        else:
             if condition not in calib_data:
                 messagebox.showerror("Error", f"No calibration results found for condition '{condition}'.")
                 return
 
             self.condition = condition
-            self.stim_freq = float(self.stim_freq_var.get().strip())
-           
+            
             # Get calibration data for both conditions to find a commonly tolerated level
             tavns_data = calib_data.get("taVNS", {})
             sham_data = calib_data.get("sham", {})

@@ -237,6 +237,23 @@ def run_ufov_task(exp, config):
     return {'subtest1': t1, 'subtest2': t2, 'subtest3': t3}
 
 
+def get_default_config():
+    """Return default configuration values for the UFOV task."""
+    return {
+        'circleRadiusPercent': 0.4,
+        'maskDuration': 500,
+        'startingStepSize': 3,
+        'downwardStaircaseStartFrames': 20,
+        'practiceStimFrames': 20,
+        'maxReversals': 9,
+        'minFrame': 1,
+        'maxFrame': 30,
+        'maxTrials': 100,
+        'num_trials': 50,
+        'practiceTrials': 16
+    }
+
+
 def load_config(config_path):
     with open(config_path, 'r') as f:
         return json.load(f)
@@ -244,17 +261,20 @@ def load_config(config_path):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="UFOV Task")
-    parser.add_argument("--config", required=True, help="Path to configuration file")
+    parser.add_argument("--config", required=False, help="Path to configuration file (optional)")
     args = parser.parse_args()
-    config = load_config(args.config)
-
-    # minimal default updates
+    
+    # Load config if provided, otherwise use empty dict for defaults
+    loaded_config = load_config(args.config) if args.config else {}
+    
+    # Start with defaults and update with any provided config values
+    config = get_default_config()
+    config.update(loaded_config)
+    
+    # Add runtime configuration
     config.update({
         "datetime": datetime.datetime.today(),
         "experiment": "UFOV",
-        "num_trials": config.get('num_trials', 50),
-        "practiceStimFrames": config.get('practiceStimFrames', 20),
-        "practiceTrials": 16,
     })
 
     exp = Experiment(config)
