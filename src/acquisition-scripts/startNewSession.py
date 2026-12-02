@@ -1,16 +1,26 @@
 import os
 import sys
 import json
+import math
 import random
 import subprocess
+import time
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
+from condition_assignment import assign_scwt_order
+
 BASE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "Data")
 CALIBRATE_SCRIPT = r"calibrateStimulation.py"
+SCWT_EXPERIMENT = "Stroop Color Word Task"
+SCWT_CONDITION_LABELS = {
+    "reinforcement_tavns": "Reinforcement taVNS",
+    "priming_tavns": "Priming taVNS",
+    "sham": "Sham (scapha)",
+}
 EXPERIMENT_SCRIPTS = {
-    "Stroop Color Word Task": r"stroopTask.py",
+    SCWT_EXPERIMENT: r"stroopTask.py",
     "Stroop Squared": r"stroopSquared.py",
     "PLRT": r"PLRT.py"
 }
@@ -26,6 +36,7 @@ class SessionGUI(tk.Tk):
         self.condition = ""
         self.default_percentage = '150%'  # Default to 150% of threshold
         self.config_path = None
+        self.inter_block_interval_s = None
 
         # New variables for calibration frequency options
         self.calib_freq_30_var = tk.BooleanVar(value=True)
@@ -37,7 +48,7 @@ class SessionGUI(tk.Tk):
 
     def create_session_window(self):
         self.title("Start New Session")
-        self.geometry("400x500")
+        self.geometry("440x580")
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self.quit)
 
@@ -57,6 +68,11 @@ class SessionGUI(tk.Tk):
         order_cb = ttk.Combobox(frame, textvariable=self.order_var, state="readonly", values=order_options)
         order_cb.grid(row=row, column=1, sticky="ew", pady=(0, 10))
         order_cb.current(0)
+        row += 1
+
+        ttk.Label(frame, text="SCWT inter-block rest (seconds):").grid(row=row, column=0, sticky="w", pady=(0, 10))
+        self.inter_block_interval_var = tk.StringVar()
+        ttk.Entry(frame, textvariable=self.inter_block_interval_var).grid(row=row, column=1, sticky="ew", pady=(0, 10))
         row += 1
 
         # New: Calibration Frequency options as checkboxes
@@ -174,6 +190,16 @@ class SessionGUI(tk.Tk):
             messagebox.showerror("Input Error", "Please select a Condition Order.") 
             return
 
+        interval_text = self.inter_block_interval_var.get().strip()
+        if interval_text:
+            try:
+                self.inter_block_interval_s = float(interval_text)
+                if not math.isfinite(self.inter_block_interval_s) or self.inter_block_interval_s < 0:
+                    raise ValueError("Inter-block rest must be a finite, non-negative number of seconds.")
+            except ValueError as e:
+                messagebox.showerror("Input Error", f"Please enter a valid SCWT inter-block rest: {e}")
+                return
+
         self.order = order
         self.session_dir = os.path.join(BASE_DIR, pid, self.date_str)
         os.makedirs(self.session_dir, exist_ok=True)
@@ -226,6 +252,8 @@ class SessionGUI(tk.Tk):
             "bitalino_srate": int(self.bitalino_srate_var.get()),
             "bitalino_channels": [int(x) for x in self.bitalino_ch_var.get().split(",") if x.strip()]
         })
+        if self.inter_block_interval_s is not None:
+            cfg["inter_block_interval_s"] = self.inter_block_interval_s
         with open(self.config_path, "w") as f:
             json.dump(cfg, f, indent=2)
 
@@ -286,7 +314,9 @@ class SessionGUI(tk.Tk):
         # Number of Blocks
         ttk.Label(frm, text="Number of Blocks:").grid(row=next_row + 1, column=0, pady=(0, 10), sticky="w")
         self.blocks_var = tk.StringVar(value="4")  # Default to 4 blocks
-        ttk.Entry(frm, textvariable=self.blocks_var).grid(row=next_row + 1, column=1, columnspan=2, sticky="e",pady=(0, 10))
+        self.blocks_entry = ttk.Entry(frm, textvariable=self.blocks_var)
+        self.blocks_entry.grid(row=next_row + 1, column=1, columnspan=2, sticky="e",pady=(0, 10))
+        cb.bind("<<ComboboxSelected>>", self._on_experiment_selected)
 
         # Default Percentage of PT Dropdown
         ttk.Label(frm, text="% of PT:").grid(row=next_row + 2, column=0, sticky="w",pady=(0, 10))
@@ -306,14 +336,21 @@ class SessionGUI(tk.Tk):
             messagebox.showerror("Invalid Input", "Please select an experiment.")
             return
 
-        blocks_value = self.blocks_var.get().strip()
-        try:
-            self.num_blocks = int(blocks_value)
-            if self.num_blocks <= 0:
-                raise ValueError("Number of blocks must be positive.")
-        except ValueError as e:
-            messagebox.showerror("Invalid Input", f"Please enter a valid number of blocks: {e}")
-            return
+        self.is_scwt = exp == SCWT_EXPERIMENT
+        if self.is_scwt:
+            if self.inter_block_interval_s is None:
+                messagebox.showerror("Invalid Input", "Enter the SCWT inter-block rest in seconds.")
+                return
+            self.num_blocks = 3
+        else:
+            blocks_value = self.blocks_var.get().strip()
+            try:
+                self.num_blocks = int(blocks_value)
+                if self.num_blocks <= 0:
+                    raise ValueError("Number of blocks must be positive.")
+            except ValueError as e:
+                messagebox.showerror("Invalid Input", f"Please enter a valid number of blocks: {e}")
+                return
 
         stim_freq_value = self.stim_freq_var.get().strip()
         
@@ -343,7 +380,28 @@ class SessionGUI(tk.Tk):
             self.stim_freq = 0
             self.default_percentage= "0%"
 
+        if self.is_scwt:
+            try:
+                self.scwt_condition_order = assign_scwt_order(
+                    BASE_DIR, self.participant_id_var.get().strip()
+                )
+            except (OSError, ValueError, json.JSONDecodeError) as e:
+                messagebox.showerror("Condition Assignment Error", f"Could not assign the Stroop condition order: {e}")
+                return
+            cfg["condition_order"] = self.scwt_condition_order
+            cfg["condition_order_protocol"] = "scwt-three-condition-v1"
+            cfg["inter_block_interval_s"] = self.inter_block_interval_s
+            with open(self.config_path, "w", encoding="utf-8") as config_file:
+                json.dump(cfg, config_file, indent=2)
+
         self._build_experiment_frame()
+
+    def _on_experiment_selected(self, _event=None):
+        if self.exp_var.get() == SCWT_EXPERIMENT:
+            self.blocks_var.set("3")
+            self.blocks_entry.state(["disabled"])
+        else:
+            self.blocks_entry.state(["!disabled"])
 
     def _build_experiment_frame(self):
         for w in self.winfo_children():
@@ -358,10 +416,14 @@ class SessionGUI(tk.Tk):
 
         self.info_lbl = ttk.Label(frm, text="")
         self.info_lbl.grid(row=2, column=0, columnspan=2, pady=(0, 10))
+        self.rest_lbl = ttk.Label(frm, text="")
+        self.rest_lbl.grid(row=3, column=0, columnspan=2, pady=(0, 10))
         frm.columnconfigure(0, weight=1)
         frm.columnconfigure(1, weight=1)
-        ttk.Button(frm, text="Set block no.", command=self.set_block).grid(row=3, column=0, pady=5)
-        ttk.Button(frm, text="Start Block", command=self.start_block).grid(row=3, column=1, pady=5)
+        if not self.is_scwt:
+            ttk.Button(frm, text="Set block no.", command=self.set_block).grid(row=4, column=0, pady=5)
+        self.start_block_button = ttk.Button(frm, text="Start Block", command=self.start_block)
+        self.start_block_button.grid(row=4, column=1, pady=5)
         self._update_info()
 
     def set_block(self):
@@ -421,13 +483,18 @@ class SessionGUI(tk.Tk):
             return
         
         
-        cond_char = self.order[self.block_idx]
-        if cond_char.upper() == "S":
-            condition = "sham"
-        elif cond_char.upper() == "T":
-            condition = "taVNS"
+        if self.block_idx < 0:
+            condition = "practice"
+        elif self.is_scwt:
+            condition = self.scwt_condition_order[self.block_idx]
         else:
-            condition = "unknown"
+            cond_char = self.order[self.block_idx]
+            if cond_char.upper() == "S":
+                condition = "sham"
+            elif cond_char.upper() == "T":
+                condition = "taVNS"
+            else:
+                condition = "unknown"
 
         if self.block_idx < 0:
             txt = "Practice Block - TURN OFF STIMULATOR."
@@ -437,14 +504,17 @@ class SessionGUI(tk.Tk):
             self.percentage  = "0%"
             self.rating = 0
         elif not cfg['trigger_stim']:
+            self.condition = condition
+            display_condition = SCWT_CONDITION_LABELS.get(condition, condition)
             txt = (f"Block {self.block_idx + 1}/{self.num_blocks} - "
-                   f"Condition: {condition}")
+                   f"Condition: {display_condition}")
             self.current_amplitude = 0.0
             self.stim_freq = 0
             self.percentage = "0%"
             self.rating = 0
         else:
-            if condition not in calib_data:
+            calibration_condition = "taVNS" if self.is_scwt else condition
+            if calibration_condition not in calib_data:
                 messagebox.showerror("Error", f"No calibration results found for condition '{condition}'.")
                 return
 
@@ -494,17 +564,25 @@ class SessionGUI(tk.Tk):
                 messagebox.showwarning("Calibration Mismatch", "Could not find a commonly tolerated stimulation level. Defaulting to 100%. Please check calibration.")
 
             # Determine the current for the specific condition of this block
-            current_calib_data = calib_data.get(condition, {})
+            current_calib_data = calib_data.get(calibration_condition, {})
             current_values = current_calib_data.get("calculated_currents", {})
             
             self.percentage = best_percentage
             self.current_amplitude = current_values.get(best_percentage, 0.0)
             self.rating = current_calib_data.get("perceived rating", {}).get(best_percentage, 0)
 
+            display_condition = SCWT_CONDITION_LABELS.get(condition, condition)
             txt = (f"Block {self.block_idx + 1}/{self.num_blocks} - "
-                   f"Condition: {condition} - {self.percentage} Amp: {self.current_amplitude:.2f} mA - {self.stim_freq} Hz")
+                   f"Condition: {display_condition} - {self.percentage} Amp: {self.current_amplitude:.2f} mA - {self.stim_freq} Hz")
 
         self.info_lbl.config(text=txt)
+        if self.is_scwt and self.block_idx > 0:
+            interval = self.inter_block_interval_s
+            self.rest_lbl.config(
+                f"Inter-block rest: {interval:g} seconds; technician confirmation is required before starting."
+            )
+        else:
+            self.rest_lbl.config(text="")
 
         try:
             with open(self.config_path, "r+") as f:   # type: ignore
@@ -525,15 +603,48 @@ class SessionGUI(tk.Tk):
         return
 
     def start_block(self):
+        if self.is_scwt and self.block_idx >= 0:
+            condition = self.scwt_condition_order[self.block_idx]
+            condition_label = SCWT_CONDITION_LABELS[condition]
+            if not messagebox.askyesno(
+                "Confirm Electrode Setup",
+                f"Technician: confirm the electrodes for {condition_label} are connected before starting this block."
+            ):
+                return
+
         exp = self.exp_var.get()
         script = os.path.join(os.path.dirname(os.path.realpath(__file__)), EXPERIMENT_SCRIPTS[exp])
         try:
             subprocess.run([str(sys.executable), str(script), "--config", str(self.config_path)], check=True, text=True)
         except subprocess.CalledProcessError as e:
             messagebox.showerror("Execution Error", f"Failed to execute experiment: {e}")
-            # return
+            return
         self.block_idx += 1
         self._update_info()
+        if self.is_scwt and 0 < self.block_idx < self.num_blocks:
+            self._start_inter_block_countdown()
+
+    def _start_inter_block_countdown(self):
+        interval = self.inter_block_interval_s
+        if interval is None or interval <= 0:
+            return
+
+        self.start_block_button.state(["disabled"])
+        deadline = time.monotonic() + interval
+
+        def update_countdown():
+            remaining = max(0, deadline - time.monotonic())
+            if remaining <= 0:
+                self.rest_lbl.config(
+                    "Inter-block rest complete; technician confirmation is required before starting."
+                )
+                self.start_block_button.state(["!disabled"])
+                return
+
+            self.rest_lbl.config(f"Inter-block rest: {math.ceil(remaining)} seconds remaining.")
+            self.after(min(1000, max(1, int(remaining * 1000))), update_countdown)
+
+        update_countdown()
 
 if __name__ == "__main__":
     app = SessionGUI()

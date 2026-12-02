@@ -37,18 +37,32 @@ def sleep(duration, get_now=time.perf_counter):
 def setByte(port, value):
   return inpout.Out32(port, value)
 
-def send_stim_train(port, freq, duration):
+def send_stim_train(port, freq, duration, marker_code=0, on_start=None, marker_duration=0.1):
+        if freq <= 0:
+            raise ValueError("Stimulation frequency must be greater than zero.")
+        if duration <= 0:
+            raise ValueError("Stimulation duration must be greater than zero.")
+
         Ptrigdur = 100e-6 #this is the trigger duration for one pulse in seconds
         NumPlse = int(duration*freq) #this is the number of pulses in a train
         PlsePeriod = 1/freq - Ptrigdur # this is the period of the pulse rate in seconds
 
         def code_stim():
+            start_time = time.perf_counter()
             for i in range(NumPlse):
-                setByte(port,1)
+                setByte(port,marker_code | 1)
+                if i == 0 and on_start is not None:
+                    on_start()
                 time.sleep(Ptrigdur)
-                setByte(port,0)
+                marker_active = time.perf_counter() - start_time < marker_duration
+                setByte(port,marker_code if marker_active else 0)
                 time.sleep(PlsePeriod)
-        threading.Thread(target=code_stim).start()
+            if time.perf_counter() - start_time < marker_duration:
+                time.sleep(marker_duration - (time.perf_counter() - start_time))
+                setByte(port,0)
+        thread = threading.Thread(target=code_stim)
+        thread.start()
+        return thread
 
 
 def trigout():
@@ -64,4 +78,3 @@ def trigout():
 #
 #    
 # trigout() #now run trigout
-

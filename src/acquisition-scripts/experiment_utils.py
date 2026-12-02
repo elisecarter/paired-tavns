@@ -495,14 +495,21 @@ class Experiment:
             })
     
 
-    def send_trigger(self, trigger_label, duration=0.1):
+    def send_trigger(self, trigger_label, duration=0.1, marker_label=None, on_stim_start=None):
         # if self.trigger_code_task is not None:
         # Get the trigger code for the specified label  
         
         value = self.trigger_codes[trigger_label]
 
         if trigger_label == 'stim_on':
-            send_stim_train(self.lpt1, self.stim_freq, self.stim_dur)
+            marker_code = self.trigger_codes[marker_label] if marker_label else 0
+            return send_stim_train(
+                self.lpt1,
+                self.stim_freq,
+                self.stim_dur,
+                marker_code=marker_code,
+                on_start=on_stim_start
+            )
         else:
             write_trigger_code(self.lpt1, value, duration=duration)
 

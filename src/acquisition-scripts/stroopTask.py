@@ -1,8 +1,9 @@
 from psychopy import visual, core, event
-import random, datetime
+import random, datetime, time
 import argparse, json
 import csv, os
 import sys
+import threading
 from experiment_utils import Experiment
 
 
@@ -69,20 +70,64 @@ def run_stroop_task(exp, config):
 
     # Open a CSV file to save data
     with open(stroopPath, 'w', newline='') as csvfile:
-        fieldnames = ['trial_number', 'trial_type', 'stim_word', 'stim_color', 'response_side',  'rt', 'correct', 'score']
+        fieldnames = [
+            'participant_id', 'condition', 'block_number', 'condition_order',
+            'trial_number', 'trial_type', 'stim_word', 'stim_color', 'response_side',
+            'rt', 'correct', 'score', 'fixation_jitter_s', 'fixation_onset_task_s',
+            'cue_onset_task_s', 'response_task_s', 'stimulation_scheduled_task_s',
+            'stimulation_actual_port_write_task_s'
+        ]
         stroopWriter = csv.DictWriter(csvfile, fieldnames=fieldnames)
         stroopWriter.writeheader()
 
         score = 0
+        taskClock = core.MonotonicClock()
+        condition = config.get('condition', 'practice')
+        block_number = config.get('block_no', '')
+        condition_order = json.dumps(config.get('condition_order', []))
+        reinforcement_conditions = {'reinforcement_tavns', 'sham'}
         for idx, trial in enumerate(trials):
             event_label = 'cue_congruent' if trial['congruent'] else 'cue_incongruent'
+            fixation_jitter_s = random.uniform(1.0, 2.0)
+            stimulation_scheduled_time = ''
+            stimulation_actual_time = ''
+            fixation_onset_time = ''
+            cue_onset_time = ''
+            response_time = ''
+
             # Start fixation
             fixation.autoDraw = True
+            if exp.trigger_stim and condition == 'priming_tavns':
+                priming_stim_started = threading.Event()
+
+                def record_priming_stim_start():
+                    nonlocal stimulation_actual_time
+                    stimulation_actual_time = taskClock.getTime()
+                    priming_stim_started.set()
+
+                def start_priming_stimulation():
+                    nonlocal fixation_onset_time, stimulation_scheduled_time
+                    fixation_onset_time = taskClock.getTime()
+                    stimulation_scheduled_time = fixation_onset_time
+                    marker_label = 'fixation_start' if exp.send_trigger_codes else None
+                    exp.send_trigger(
+                        'stim_on',
+                        marker_label=marker_label,
+                        on_stim_start=record_priming_stim_start
+                    )
+
+                win.callOnFlip(start_priming_stimulation)
             win.flip()
-            if exp.send_trigger_codes: exp.send_trigger('fixation_start') # send trigger for congr
+            if not (exp.trigger_stim and condition == 'priming_tavns'):
+                fixation_onset_time = taskClock.getTime()
+            if exp.trigger_stim and condition == 'priming_tavns':
+                if not priming_stim_started.wait(timeout=1):
+                    raise RuntimeError("Priming stimulation did not start at fixation onset.")
+                exp.log_event(f"stim_{condition}")
+            elif exp.send_trigger_codes:
+                exp.send_trigger('fixation_start')
             exp.log_event("fixation_start")
-            #stimStarted = False
-            core.wait(config['baseline_dur'])  # Wait for baseline duration
+            core.wait(fixation_jitter_s)
             
             # Show stimulus
             stimulus.setText(trial['word'])
@@ -93,6 +138,7 @@ def run_stroop_task(exp, config):
             fixation.autoDraw = False
             win.flip()
             trialClock = core.MonotonicClock()  # track exact stimulus (cue) time
+            cue_onset_time = taskClock.getTime()
 
             # Push trigger code to DAQ
             if exp.send_trigger_codes: exp.send_trigger(event_label)
@@ -101,6 +147,7 @@ def run_stroop_task(exp, config):
             # Wait for response
             keys = event.waitKeys(keyList=all_keys,timeStamped=trialClock) # type: ignore
             rt = keys[0][1]  # Get the response time from the key press # type: ignore
+            response_time = cue_onset_time + rt
 
             # Get the color associated with the key pressed
             response = reverse_mapping.get(keys[0][0]) if keys else None
@@ -109,9 +156,22 @@ def run_stroop_task(exp, config):
             if correct:
                 if exp.send_trigger_codes: exp.send_trigger('response_correct') 
                 exp.log_event('response_correct') # LSL event
-                if exp.trigger_stim: 
-                    if exp.send_trigger_codes: exp.send_trigger('stim_on')
-                    exp.log_event(f"stim_{exp.condition}") # LSL event
+                if exp.trigger_stim and condition in reinforcement_conditions:
+                    stimulation_scheduled_time = response_time + 0.2
+                    delay = stimulation_scheduled_time - taskClock.getTime()
+                    if delay > 0:
+                        core.wait(delay)
+                    stimulation_started = threading.Event()
+
+                    def record_reinforcement_stim_start():
+                        nonlocal stimulation_actual_time
+                        stimulation_actual_time = taskClock.getTime()
+                        stimulation_started.set()
+
+                    exp.send_trigger('stim_on', on_stim_start=record_reinforcement_stim_start)
+                    if not stimulation_started.wait(timeout=1):
+                        raise RuntimeError("Reinforcement stimulation did not start.")
+                    exp.log_event(f"stim_{condition}")
                 exp.correct_sound.stop()  # Stop the sound if it was playing
                 exp.correct_sound.play()
                 score += 1
@@ -129,6 +189,10 @@ def run_stroop_task(exp, config):
             response_side = 'left' if response in ['red', 'green'] else 'right' if response in ['blue', 'yellow'] else 'unknown'
             # Save data
             stroopWriter.writerow({
+                'participant_id': exp.ID,
+                'condition': condition,
+                'block_number': block_number,
+                'condition_order': condition_order,
                 'trial_number': idx + 1,
                 'trial_type': trial['congruent'],
                 'stim_word': trial['word'],
@@ -136,7 +200,13 @@ def run_stroop_task(exp, config):
                 'response_side': response_side,
                 'rt': rt,
                 'correct': correct,
-                'score': score
+                'score': score,
+                'fixation_jitter_s': fixation_jitter_s,
+                'fixation_onset_task_s': fixation_onset_time,
+                'cue_onset_task_s': cue_onset_time,
+                'response_task_s': response_time,
+                'stimulation_scheduled_task_s': stimulation_scheduled_time,
+                'stimulation_actual_port_write_task_s': stimulation_actual_time
             })
 
             
@@ -158,7 +228,6 @@ def get_default_config():
         "datetime": datetime.datetime.today(),
         "num_trials": 30,   # Number of trials in the experiment
         "ratio_incongruent": 0.5,   # Ratio of incongruent trials to total trials
-        "baseline_dur": 1.0,    # Duration of fixation before Stroop cue
         "poststim_dur": 3.0,     # Duration of fixation after response
         "stim_dur": 0.5,    # stimulation train duration
     }
@@ -179,6 +248,7 @@ if __name__ == '__main__':
     # Start with defaults and update with any provided config values
     config = get_default_config()
     config.update(loaded_config)
+    config["stim_dur"] = 0.5
     if config['condition'] == "practice":
         config.update({
         "trigger_stim": False,
