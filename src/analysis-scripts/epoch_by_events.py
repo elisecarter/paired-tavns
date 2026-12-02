@@ -8,10 +8,50 @@ import argparse
 import sys
 import traceback
 
+def _parse_event_string(event_str):
+    """Extract event_type, congruency, and correctness from event string.
+    
+    Expected format: 'flash_start', 'cue_congruent_correct', 'cue_incongruent_incorrect'
+    Returns: (event_type, congruency, correctness)
+    """
+    if event_str is None:
+        return None, None, None
+    
+    event_str = str(event_str).strip().lower()
+    
+    # Extract event type (flash, cue)
+    event_type = None
+    if 'stim_on' in event_str or 'stim on' in event_str:
+        event_type = 'stim_on'
+    if 'flash' in event_str:
+        event_type = 'flash'
+    elif 'cue' in event_str:
+        event_type = 'cue'
+    elif 'response' in event_str:
+        event_type = 'response'
+    
+    # Extract congruency if present
+    congruency = None
+    if 'congruent' in event_str and 'incongruent' not in event_str:
+        congruency = 'congruent'
+    elif 'incongruent' in event_str:
+        congruency = 'incongruent'
+    
+    # Extract correctness if present
+    correctness = None
+    if 'correct' in event_str and 'incorrect' not in event_str:
+        correctness = 'correct'
+    elif 'incorrect' in event_str:
+        correctness = 'incorrect'
+    
+    return event_type, congruency, correctness
+
+
 
 def _compute_trace_summary(time, values):
     t = np.asarray(time, dtype=float)
     v = np.asarray(values, dtype=float)
+    original_t, original_v = t.copy(), v.copy()
     valid_mask = np.isfinite(t) & np.isfinite(v)
     t = t[valid_mask]
     v = v[valid_mask]
@@ -25,8 +65,11 @@ def _compute_trace_summary(time, values):
     max_idx = int(np.nanargmax(v))
     min_idx = int(np.nanargmin(v))
     try:
-        auc = float(np.trapezoid(v, x=t))
-        abs_auc = float(np.trapezoid(np.abs(v), x=t))
+        adjacent = valid_mask[:-1] & valid_mask[1:]
+        widths = np.diff(original_t)[adjacent]
+        left, right = original_v[:-1][adjacent], original_v[1:][adjacent]
+        auc = float(np.sum((left + right) * 0.5 * widths)) if widths.size else np.nan
+        abs_auc = float(np.sum((np.abs(left) + np.abs(right)) * 0.5 * widths)) if widths.size else np.nan
     except Exception:
         auc = np.nan
         abs_auc = np.nan
@@ -48,7 +91,7 @@ def _compute_trace_summary(time, values):
 def _build_next_response_maps(event_series):
     events = event_series.fillna('').astype(str).str.lower().to_numpy()
     resp_mask = np.char.find(events.astype(str), 'response') >= 0
-    corr_mask = resp_mask & (np.char.find(events.astype(str), 'correct') >= 0)
+    corr_mask = resp_mask & (np.char.find(events.astype(str), 'correct') >= 0) & (np.char.find(events.astype(str), 'incorrect') < 0)
 
     n = len(events)
     next_resp = np.full(n, -1, dtype=int)
@@ -70,8 +113,28 @@ def prepare_block_events(ts_data, experiment_type):
         return pd.DataFrame(columns=['event', 'trial'])
 
     df_events = pd.DataFrame({'event': ts_data['Event'].dropna().astype(str)})
+    if 'PLRT' in str(experiment_type):
+        # Multiple event labels can occupy one 200-Hz sample. Keep the sample
+        # index for alignment, but never use a compound label as an event class.
+        df_events['event'] = df_events['event'].str.split('|', regex=False)
+        df_events = df_events.explode('event')
+        df_events['event'] = df_events['event'].str.strip()
+        labels = df_events['event'].str.lower()
+        keep = labels.str.contains('flash_start|stim_on', regex=True) | labels.isin(['flash', 'stim'])
+        df_events = df_events[keep].copy()
+        if df_events.empty:
+            return pd.DataFrame(columns=['event', 'trial'])
+        # Ignore a duplicate marker at the same sample, not repeated trials.
+        duplicate_keys = pd.MultiIndex.from_arrays([df_events.index, df_events['event']])
+        df_events = df_events[~duplicate_keys.duplicated()].copy()
+        # Number flash and stimulation trials independently, so a coincident
+        # stimulation marker cannot shift the flash trial numbers.
+        family = np.where(df_events['event'].str.contains('flash', case=False),
+                          'flash', 'stim')
+        df_events['trial'] = df_events.groupby(family, sort=False).cumcount() + 1
+        return df_events
     if experiment_type in ['SCWT', 'StroopSquared', 'PLRT']:
-        df_events = df_events[df_events['event'].str.contains('flash_start|cue|response', case=False, na=False)].copy()
+        df_events = df_events[df_events['event'].str.contains('stim_on|flash_start|cue|response', case=False, na=False)].copy()
         if df_events.empty:
             return pd.DataFrame(columns=['event', 'trial'])
 
@@ -91,8 +154,34 @@ def prepare_block_events(ts_data, experiment_type):
 
     return df_events
 
-def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post_event_dur: float = 5.0, block_cfg=None, baseline_method='delta'):
-    """Returns a tidy dataframe with trial-epoch data for the specified event."""
+def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post_event_dur: float = 5.0, block_cfg=None, baseline_method='delta', baseline_start=None, baseline_end=0.0, signals=None, max_missing_fraction=0.0, max_baseline_missing_fraction=0.0):
+    """Return sample-level raw/corrected epochs and one feature row per trial/signal.
+
+    Windows are [start, end), relative to the event. Baseline defaults to the
+    full pre-event interval; an explicit end may extend after time zero. For
+    zscore, the entire block is standardized first, then this trial-specific
+    baseline is subtracted from the standardized epoch.
+    Event time remains zero. Standard deviation uses ddof=0. Invalid corrections
+    are NaN, never an invented divisor. Quality is assessed separately per signal.
+    Missingness rejection precedes linear interpolation of internal gaps in
+    eligible trials. Baseline correction and features use the interpolated trace.
+    value_original preserves observed data; value_raw is before baseline
+    correction but after interpolation. Edge gaps are left missing.
+    All in-bounds trials are retained for audit; value is NaN for rejected trials
+    so existing group analyses exclude them. value_raw/value_corrected preserve
+    the available traces for paired inspection.
+    """
+    baseline_start = -pre_event_dur if baseline_start is None else baseline_start
+    if baseline_method not in {'delta', 'zscore', 'percent_change', 'none'}:
+        raise ValueError("Unknown baseline correction method")
+    if not np.isfinite([pre_event_dur, post_event_dur, baseline_start, baseline_end]).all():
+        raise ValueError("Epoch and baseline bounds must be finite")
+    if pre_event_dur <= 0 or post_event_dur <= 0:
+        raise ValueError("Epoch durations must be positive")
+    if not -pre_event_dur <= baseline_start < baseline_end <= post_event_dur:
+        raise ValueError("Baseline must lie within the extracted epoch, with start < end")
+    if not (0 <= max_missing_fraction <= 1 and 0 <= max_baseline_missing_fraction <= 1):
+        raise ValueError("Missingness thresholds must be between zero and one")
     # Convert timestamps to numeric seconds (handle datetime or numeric)
     if np.issubdtype(block_data['Timestamps'].dtype, np.datetime64) or hasattr(block_data['Timestamps'].dtype, 'tz'):
         times = pd.to_datetime(block_data['Timestamps']).astype('datetime64[ns]').astype('int64') / 1e9
@@ -103,7 +192,12 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
     diffs = np.diff(times)
     if len(diffs) == 0:
         return None, None
+    if not np.isfinite(times).all() or np.any(diffs <= 0):
+        raise ValueError("Timestamps must be finite, unique and increasing")
+    times = np.asarray(times, dtype=float)
     dt = float(np.median(diffs))
+    if not np.allclose(diffs, dt, rtol=0.01, atol=1e-6):
+        raise ValueError("Epoching requires uniformly sampled timestamps")
     if dt <= 0 or np.isnan(dt):
         return None, None
 
@@ -113,6 +207,23 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
     timeseries_data = []
     feature_rows = []
     skipped_missing_trials = 0
+    signal_columns = list(signals) if signals is not None else list(
+        block_data.columns.difference(['Timestamps', 'Event', 'nSeq']))
+    missing_signals = set(signal_columns) - set(block_data.columns)
+    if missing_signals:
+        raise ValueError(f"Requested signals not found: {sorted(missing_signals)}")
+    block_zscore_stats = {}
+    if baseline_method == 'zscore':
+        for sig in signal_columns:
+            block_values = pd.to_numeric(block_data[sig], errors='coerce').to_numpy(dtype=float)
+            block_values = block_values[np.isfinite(block_values)]
+            block_mean = float(np.mean(block_values)) if block_values.size else np.nan
+            block_std = float(np.std(block_values, ddof=0)) if block_values.size else np.nan
+            block_zscore_stats[sig] = {
+                'mean': block_mean,
+                'std': block_std,
+                'n_valid': int(block_values.size),
+            }
     event_positions = block_data.index.get_indexer(event_df.index)
     valid_event_mask = event_positions >= 0
     event_positions = event_positions[valid_event_mask]
@@ -132,12 +243,14 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
     condition_val = block_cfg.get('condition') if block_cfg else None
     experiment_val = block_cfg.get('experiment') if block_cfg else None
     block_val = block_cfg.get('block_no') if block_cfg else None
+    frequency_val = block_cfg.get('stim_freq', block_cfg.get('stim_f')) if block_cfg else None
+    percent_threshold_val = block_cfg.get('percent_PT', block_cfg.get('percent_threshold')) if block_cfg else None
 
     for i, pos in enumerate(event_positions):
 
         start_ind = pos - pre_samples
         end_ind = pos + post_samples
-        if start_ind < 0 or end_ind > (len(block_data) - 1):
+        if start_ind < 0 or end_ind > len(block_data):
             continue
 
         rel_time = times[start_ind:end_ind] - times[pos]
@@ -146,76 +259,135 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
         if next_resp is not None and next_corr is not None and pos + 1 < len(block_data):
             cand_corr = next_corr[pos + 1]
             cand_resp = next_resp[pos + 1]
-            resp_pos = cand_corr if cand_corr != -1 else cand_resp
+            # Use the first response, including incorrect responses, and never
+            # borrow a response from a subsequent cue trial.
+            resp_pos = cand_resp
+            if resp_pos != -1:
+                intervening = block_data['Event'].iloc[pos + 1:resp_pos].fillna('').astype(str)
+                if intervening.str.contains('cue|flash_start', case=False, regex=True).any():
+                    resp_pos = -1
             if resp_pos != -1:
                 rt = float(times[resp_pos] - times[pos])
 
-        for sig in block_data.columns.difference(['Timestamps', 'Event', 'nSeq']):
+        for sig in signal_columns:
             values = block_data[sig].iloc[start_ind:end_ind].to_numpy(dtype=float)
             
-            # outlier_threshold = 3 * np.nanstd(values)
-            # outliers = np.abs(values - np.nanmean(values)) > outlier_threshold
-            # values[outliers] = np.nan  # mark outliers as NaN
-            # if sig == 'pupilDiameter':
-            #     plt.figure(figsize=(10, 4))
-            #     plt.plot(rel_time, values - np.nanmean(values), label='Original')
-            #     plt.axhline(y=outlier_threshold, color='r', linestyle='--', label='Outlier Threshold')
-            #     plt.axhline(y=-outlier_threshold, color='r', linestyle='--')
-            #     plt.title(f'percent bad data: {np.sum(np.isnan(values)) / len(values) * 100:.2f}%')
-            #     plt.legend()
-            #     plt.show()
-            
-            # determine percent interpolated
-            if np.sum(np.isnan(values)) / len(values) > 0.40:
-                # skip trials with >40% bad/missing data
-                skipped_missing_trials += 1
-                continue
-
-            # interpolate missing data linearly
-            nans = np.isnan(values)
-            if np.any(nans):
-                values[nans] = np.interp(rel_time[nans], rel_time[~nans], values[~nans])
-             
-    
-            
-            
-
-            # baseline window derived from pre_event_dur
-            BL_mask = (rel_time >= -pre_event_dur) & (rel_time < 0)
+            values = values.copy()
+            values[~np.isfinite(values)] = np.nan
+            original_values = values.copy()
+            # Round only for boundary comparisons, avoiding timestamp
+            # cancellation errors at e.g. exactly -1 s.
+            relative_bounds = np.round(rel_time, 9)
+            BL_mask = (relative_bounds >= baseline_start) & (relative_bounds < baseline_end)
             BL_vals = values[BL_mask]
-            if BL_vals.size == 0:
-                BL_mean = 0.0
-                BL_std = 1.0
-                baseline_flag = False
-            else:
-                BL_mean = np.nanmean(BL_vals)
-                BL_std = np.nanstd(BL_vals)
-                baseline_flag = True
-                if np.isnan(BL_std) or BL_std == 0:
-                    # avoid divide-by-zero; mark invalid baseline
-                    BL_std = 1.0
-                    baseline_flag = False
-
-            # apply selected baseline correction method
+            baseline_n = int(BL_vals.size)
+            baseline_n_valid = int(np.isfinite(BL_vals).sum())
+            baseline_missing = (baseline_n - baseline_n_valid) / baseline_n if baseline_n else 1.0
+            epoch_missing = float(np.mean(~np.isfinite(original_values)))
+            passes_missingness = bool(
+                np.isfinite(original_values).any()
+                and epoch_missing <= max_missing_fraction
+                and (baseline_method == 'none' or (
+                    baseline_n_valid > 0 and baseline_missing <= max_baseline_missing_fraction)))
+            # Evaluate rejection using observed samples BEFORE filling gaps.
+            # Fill only bounded internal gaps; never extrapolate epoch edges.
+            if passes_missingness:
+                values = pd.Series(values, index=rel_time).interpolate(
+                    method='index', limit_area='inside').to_numpy(dtype=float)
+            interpolated_mask = ~np.isfinite(original_values) & np.isfinite(values)
+            baseline_original_mean = float(np.nanmean(BL_vals)) if baseline_n_valid else np.nan
+            baseline_original_std = float(np.nanstd(BL_vals)) if baseline_n_valid else np.nan
+            BL_vals = values[BL_mask]
+            baseline_n_after = int(np.isfinite(BL_vals).sum())
+            BL_mean = float(np.nanmean(BL_vals)) if baseline_n_valid else np.nan
+            BL_std = float(np.nanstd(BL_vals, ddof=0)) if baseline_n_valid else np.nan
             if baseline_method == 'zscore':
-                z_values = (values - BL_mean) / BL_std
+                block_stats = block_zscore_stats[sig]
+                block_mean = block_stats['mean']
+                block_std = block_stats['std']
+                normalized_values = ((values - block_mean) / block_std
+                                     if np.isfinite(block_std) and block_std > 0
+                                     else np.full(values.shape, np.nan))
+                normalized_baseline = normalized_values[BL_mask]
+                BL_mean = (float(np.nanmean(normalized_baseline))
+                           if np.isfinite(normalized_baseline).any() else np.nan)
+                BL_std = block_std
+                baseline_flag = bool(
+                    np.isfinite(block_mean)
+                    and np.isfinite(block_std)
+                    and block_std > 0
+                    and baseline_n_valid > 0
+                    and baseline_missing <= max_baseline_missing_fraction
+                )
+            else:
+                block_mean = block_std = np.nan
+                normalized_values = None
+                baseline_flag = bool(baseline_n_valid and baseline_missing <= max_baseline_missing_fraction)
+            baseline_reason = 'ok' if baseline_flag else 'missing_baseline'
+            if baseline_flag and baseline_method == 'percent_change' and BL_mean == 0:
+                baseline_flag, baseline_reason = False, 'zero_baseline_mean'
+            if baseline_method == 'none':
+                z_values = values.copy()
+            elif not baseline_flag:
+                z_values = np.full(values.shape, np.nan)
+            elif baseline_method == 'zscore':
+                z_values = normalized_values - BL_mean
             elif baseline_method == 'delta':
                 z_values = values - BL_mean
-            elif baseline_method == 'percent_change':
-                if BL_mean != 0:
-                    z_values = ((values - BL_mean) / BL_mean) * 100.0
-                else:
-                    z_values = values * 0.0  # avoid divide-by-zero
-            elif baseline_method == 'none':
-                z_values = values # no baseline correction
+            else:
+                z_values = (values - BL_mean) / BL_mean * 100.0
+
+            trial_valid = bool(
+                np.isfinite(values).any() and epoch_missing <= max_missing_fraction
+                and (baseline_flag or baseline_method == 'none'))
+            reasons = []
+            if not np.isfinite(values).any() or epoch_missing > max_missing_fraction:
+                reasons.append('epoch_missingness')
+            if not baseline_flag and baseline_method != 'none':
+                reasons.append(baseline_reason)
+            baseline_metadata = {
+                'interpolation_method': 'linear_internal',
+                'interpolation_eligible': passes_missingness,
+                'interpolated_n_samples': int(interpolated_mask.sum()),
+                'epoch_missing_fraction_after_interpolation': float(np.mean(~np.isfinite(values))),
+                'baseline_n_valid_after_interpolation': baseline_n_after,
+                'baseline_original_mean': baseline_original_mean,
+                'baseline_original_std': baseline_original_std,
+                'baseline_method': baseline_method,
+                'baseline_start_sec': float(baseline_start),
+                'baseline_end_sec': float(baseline_end),
+                'baseline_std_ddof': 0,
+                'baseline_n_samples': baseline_n,
+                'baseline_n_valid': baseline_n_valid,
+                'baseline_missing_fraction': baseline_missing,
+                'baseline_valid': baseline_flag,
+                'baseline_status': baseline_reason,
+                'baseline_mean': BL_mean,
+                'baseline_std': BL_std,
+                'block_zscore_mean': block_mean,
+                'block_zscore_std': block_std,
+                'block_zscore_n_valid': block_zscore_stats[sig]['n_valid'] if baseline_method == 'zscore' else None,
+                'epoch_start_sec': -float(pre_event_dur),
+                'epoch_end_sec': float(post_event_dur),
+                'feature_start_sec': 0.0,
+                'feature_end_sec': float(post_event_dur),
+                'epoch_missing_fraction': epoch_missing,
+                'max_missing_fraction': max_missing_fraction,
+                'max_baseline_missing_fraction': max_baseline_missing_fraction,
+                'trial_valid': trial_valid,
+                'rejection_reason': '|'.join(reasons),
+                'event_time_sec': float(times[pos]),
+                'event_sample_index': int(pos),
+            }
 
             # Extract features on post-event window (extract_features expects numpy arrays)
             features = extract_features(z_values, rel_time, sig)
+            raw_features = extract_features(values, rel_time, sig)
             
             
             
             # if PLRT, caluclate additional features
-            if 'PLRT' in (block_cfg.get('experiment', '') if block_cfg else '') and sig == 'pupilDiameter':
+            if 'PLRT' in (block_cfg.get('experiment', '') if block_cfg else '') and sig == 'pupilDiameter' and np.isfinite(z_values).all():
                 plrt_features = extract_plrt_features(z_values, rel_time)
                 if isinstance(features, dict):
                     features.update(plrt_features)
@@ -228,6 +400,7 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
                 continue
 
             trial_val = int(trial_values[i]) if np.isfinite(trial_values[i]) else None
+            event_type, congruency, correctness = _parse_event_string(str(event))
             ts_long = pd.DataFrame({
                 'id': subj_id,
                 'order': order_val,
@@ -235,11 +408,21 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
                 'condition': condition_val,
                 'experiment': experiment_val,
                 'block': block_val,
+                'frequency': frequency_val,
+                'percent_threshold': percent_threshold_val,
                 'trial': trial_val,
                 'time': np.round(rel_time, 3),
                 'signal_type': sig,
                 'event': str(event).strip(),
-                'value': np.round(z_values, 3),
+                'event_type': event_type,
+                'congruency': congruency,
+                'correctness': correctness,
+                'value': z_values if trial_valid else np.full(values.shape, np.nan),
+                'value_raw': values,
+                'value_original': original_values,
+                'interpolated': interpolated_mask,
+                'value_corrected': z_values,
+                **baseline_metadata,
                 'rt': np.round(rt, 3),
             })
             timeseries_data.append(ts_long)
@@ -251,15 +434,22 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
                 'condition': condition_val,
                 'experiment': experiment_val,
                 'block': block_val,
+                'frequency': frequency_val,
+                'percent_threshold': percent_threshold_val,
                 'trial': trial_val,
                 'event': str(event).strip(),
+                'event_type': event_type,
+                'congruency': congruency,
+                'correctness': correctness,
                 'signal_type': sig,
-                'baseline_valid': baseline_flag,
-                'baseline_mean': float(BL_mean),
-                'baseline_std': float(BL_std)
+                **baseline_metadata,
+                'rt': float(rt)
             }
             if isinstance(features, dict):
                 feature_dict.update(features)
+                feature_dict.update({f'corrected_{key}': value for key, value in features.items()})
+            if isinstance(raw_features, dict):
+                feature_dict.update({f'raw_{key}': value for key, value in raw_features.items()})
             feature_rows.append(feature_dict)
 
     # Safely concatenate only when we have collected data; otherwise return (None, None)
@@ -267,7 +457,7 @@ def epoch_by_event(block_data, event, event_df, pre_event_dur: float = 5.0, post
     feature_df = pd.DataFrame(feature_rows) if feature_rows else None
 
     if skipped_missing_trials > 0:
-        print(f"Skipped {skipped_missing_trials} epochs for event {event} due to excessive missing data (>40%).")
+        print(f"Skipped {skipped_missing_trials} epochs for event {event} due to missing or non-finite data.")
 
     if timeseries_df is None and feature_df is None:
         return None, None
@@ -472,6 +662,46 @@ def _plot_contrast(contrast_group, contrast_subject, y_label, title, output_path
     plt.close()
 
 
+def _plot_congruency_contrast(subject_contrast, condition_colors, y_label, title, output_path):
+    """Plot congruency contrast (incongruent - congruent) across conditions and subjects."""
+    plt.figure(figsize=(8, 5))
+    
+    conditions = subject_contrast['condition'].dropna().unique()
+    for cond in sorted(conditions):
+        cond_df = subject_contrast[subject_contrast['condition'] == cond]
+        col = condition_colors.get(str(cond), '#333333')
+        
+        # Compute group-level mean and SEM
+        group_mean = cond_df.groupby('time').agg(
+            n_subjects=('id', 'nunique'),
+            mean=('contrast', 'mean'),
+            std=('contrast', 'std'),
+        ).reset_index()
+        group_mean['sem'] = group_mean['std'] / np.sqrt(group_mean['n_subjects'].clip(lower=1))
+        group_mean['sem'] = group_mean['sem'].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        
+        # Plot group mean with SEM
+        plt.fill_between(group_mean['time'], 
+                         group_mean['mean'] - group_mean['sem'], 
+                         group_mean['mean'] + group_mean['sem'], 
+                         linewidth=0, color=col, alpha=0.3)
+        plt.plot(group_mean['time'], group_mean['mean'], color=col, linewidth=2.5, label=f"{cond}")
+        
+        # Plot individual subject traces
+        for sid, sgroup in cond_df.groupby('id'):
+            plt.plot(sgroup['time'], sgroup['contrast'], alpha=0.15, linewidth=0.6, color=col)
+    
+    plt.axhline(y=0, color='k', linestyle='-', linewidth=0.8, alpha=0.5)
+    plt.axvline(0, color='k', linestyle='--', linewidth=1)
+    plt.xlabel('Time (s)')
+    plt.ylabel(y_label)
+    plt.title(title)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300)
+    plt.close()
+
+
 def _compute_subject_derivative(subject_mean):
     out = subject_mean.sort_values(['id', 'condition', 'time']).copy()
     out['dval_dt'] = np.nan
@@ -526,6 +756,56 @@ def _plot_derivative(cond_deriv, subj_deriv, condition_colors, title, output_pat
 # Main Pipeline
 # ---------------------------
 
+def plot_trial_baseline_comparison(timeseries, output_dir):
+    """Plot matching raw/corrected trials; dotted lines denote rejected trials."""
+    from pathlib import Path
+    import re
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for group_index, ((event, signal), group) in enumerate(
+            timeseries.groupby(['event', 'signal_type'], sort=False)):
+        method = group['baseline_method'].iloc[0]
+        fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharex=True)
+        trial_groups = list(group.groupby(['trial', 'event_sample_index'], dropna=False))
+        colors = plt.get_cmap('tab20')
+        for index, (_, trial) in enumerate(trial_groups):
+            trial = trial.sort_values('time')
+            accepted = bool(trial['trial_valid'].iloc[0])
+            color = colors(index % 20)
+            for ax, column in zip(axes, ['value_raw', 'value_corrected']):
+                ax.plot(trial['time'], trial[column], color=color, alpha=0.55,
+                        lw=0.8, ls='-' if accepted else ':')
+        accepted_rows = group[group['trial_valid']]
+        for ax, column in zip(axes, ['value_raw', 'value_corrected']):
+            mean = accepted_rows.groupby('time')[column].mean()
+            ax.plot(mean.index, mean.values, color='black', lw=2, label='Accepted-trial mean')
+            ax.axvspan(group['baseline_start_sec'].iloc[0],
+                       group['baseline_end_sec'].iloc[0], color='gray', alpha=0.15)
+            ax.axvline(0, color='black', ls='--', lw=0.8)
+            ax.set_xlim(group['epoch_start_sec'].iloc[0], group['epoch_end_sec'].iloc[0])
+            ax.set_xlabel('Time from event (s)')
+            ax.legend(fontsize=8)
+        axes[0].set_title('Before baseline correction')
+        axes[1].set_title(f'After baseline correction: {method}')
+        axes[0].set_ylabel('Pupil diameter (mm)' if signal == 'pupilDiameter' else signal)
+        corrected_units = {'delta': 'Change (mm)' if signal == 'pupilDiameter' else 'Change',
+                           'zscore': 'Baseline z-score', 'percent_change': 'Change (%)',
+                           'none': 'Pupil diameter (mm)' if signal == 'pupilDiameter' else signal}
+        axes[1].set_ylabel(corrected_units[method])
+        counts = group.drop_duplicates(['trial', 'event_sample_index'])['trial_valid']
+        fig.suptitle(f'{event} | {signal} | {int(counts.sum())}/{len(counts)} accepted; '
+                     f"baseline [{group['baseline_start_sec'].iloc[0]:g}, "
+                     f"{group['baseline_end_sec'].iloc[0]:g}) s; dotted = rejected")
+        fig.tight_layout()
+        name = re.sub(r'[^a-zA-Z0-9_.-]+', '_', f'{event}_{signal}')
+        path = output_dir / f'{group_index:03d}_{name}_baseline_comparison.png'
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        paths.append(path)
+    return paths
+
+
 def main():
     today = datetime.datetime.today().strftime('%Y%m%d')
     
@@ -536,9 +816,35 @@ def main():
     parser.add_argument('--end-date', type=int, default=np.inf, help='End session (YYYYMMDD)')
     parser.add_argument('--dry-run', action='store_true', help='List blocks that would be processed without writing output')
     parser.add_argument('--subject', help='Optional: only process this subject folder')
-    parser.add_argument('--baseline-correct-method', choices=['zscore', 'delta', 'percent_change', 'none'], default='percent_change', help='Baseline correction method to apply to epochs')
+    parser.add_argument('--baseline-correct-method', choices=['zscore', 'delta', 'percent_change', 'none'], default='zscore', help='Baseline correction method to apply to epochs')
+    parser.add_argument('--signals', nargs='+', default=['pupilDiameter'],
+                        help='Signals to epoch (default: pupilDiameter)')
+    parser.add_argument('--pre-event-dur', type=float, default=None,
+                        help='Seconds before event to extract and display; default depends on experiment')
+    parser.add_argument('--post-event-dur', type=float, default=None,
+                        help='Seconds after event to extract, display and use for features; default depends on experiment')
+    parser.add_argument('--baseline-start', type=float, default=-0.01,
+                        help='Baseline start in seconds relative to event; default full pre-event period')
+    parser.add_argument('--baseline-end', type=float, default=0.0,
+                        help='Exclusive baseline end relative to event; positive values allowed (e.g. 0.05 for +50 ms)')
+    parser.add_argument('--max-missing-fraction', type=float, default=0.05,
+                        help='Maximum missing fraction per signal epoch (default 0.05)')
+    parser.add_argument('--max-baseline-missing-fraction', type=float, default=0.0,
+                        help='Maximum missing baseline fraction (default 0)')
     parser.add_argument('--skip-individual-plots', action='store_true', help='Skip per-subject individual trial plots to speed up runtime')
     args = parser.parse_args()
+    for name in ('pre_event_dur', 'post_event_dur'):
+        duration = getattr(args, name)
+        if duration is not None and (not np.isfinite(duration) or duration <= 0):
+            parser.error(f"--{name.replace('_', '-')} must be finite and positive")
+    if not np.isfinite(args.baseline_end):
+        parser.error("--baseline-end must be finite")
+    if args.baseline_start is not None:
+        if not np.isfinite(args.baseline_start) or args.baseline_start >= args.baseline_end:
+            parser.error("--baseline-start must be finite and less than --baseline-end")
+        if args.pre_event_dur is not None and args.baseline_start < -args.pre_event_dur:
+            parser.error("Baseline starts outside the epoch; increase --pre-event-dur")
+
 
     data_dir = args.data_dir
     date_dir = os.path.join(args.output_dir, today)
@@ -553,8 +859,8 @@ def main():
     master_timeseries = []
     # condition colors (hex) — used for plotting
     condition_colors = {
-        'sham': '#6dc8bf',
-        'taVNS': '#f15a22'
+        'sham': '#858585',
+        'taVNS': '#6666ff'
     }
     features_by_experiment = {}
     all_metrics_rows = []
@@ -571,8 +877,8 @@ def main():
             session_path = os.path.join(subject_path, session)
             if not os.path.isdir(session_path) or not (start_date <= int(session) <= end_date):
                 continue
-            if (int(session) > 20250919 and int(session) < 20251118) or (int(session) == 20250829) or (int(session) == 20251121):
-                # skip buggy sessions
+            if any(s in subject for s in ['ERC04', 'ERC33', 'ERC34', 'ERC102']):
+                # skip ids w missing data
                 continue
             
             for block in os.listdir(session_path):
@@ -614,20 +920,31 @@ def main():
 
                     with open(cfg_path, 'r') as f:
                         block_cfg = json.load(f)
-                    ts_data = pd.read_csv(ts_path)
+                    ts_data = pd.read_csv(ts_path, low_memory=False)
                     if ts_data.empty:
                         print(f"No time series data found in {block_path}")
                         continue
                     
                     experiment_type = block_cfg.get('experiment', '')
                     if 'PLRT' in experiment_type:
-                        pre, post = 0.2, 3
+                        pre, post = 1, 3.5
                     elif 'SCWT' in experiment_type:
-                        pre, post = 1, 2
+                        pre, post = 1, 3
                     elif 'StroopSquared' in experiment_type:
                         pre, post = 1, 2
                     else:
                         continue
+
+                    if args.pre_event_dur is not None:
+                        pre = args.pre_event_dur
+                    if args.post_event_dur is not None:
+                        post = args.post_event_dur
+                    baseline_start = -pre if args.baseline_start is None else args.baseline_start
+                    if not -pre <= baseline_start < args.baseline_end <= post:
+                        raise ValueError(
+                            f"Baseline [{baseline_start}, {args.baseline_end}) lies outside "
+                            f"the {experiment_type} epoch [-{pre}, {post}). "
+                            "Adjust --pre-event-dur/--post-event-dur or the baseline bounds.")
 
                     df_events = prepare_block_events(ts_data, experiment_type)
                     if df_events.empty:
@@ -639,11 +956,19 @@ def main():
                     # Collect both timeseries (long-form) and feature-level data
                     for event in marker:
                         event_df = df_events[df_events['event'] == event]
-                        trial_data = epoch_by_event(ts_data, event, event_df, pre_event_dur=pre, post_event_dur=post, block_cfg=block_cfg, baseline_method=args.baseline_correct_method)
+                        trial_data = epoch_by_event(ts_data, event, event_df, pre_event_dur=pre, post_event_dur=post, block_cfg=block_cfg,
+                                                    baseline_method=args.baseline_correct_method,
+                                                    baseline_start=args.baseline_start, baseline_end=args.baseline_end,
+                                                    signals=args.signals, max_missing_fraction=args.max_missing_fraction,
+                                                    max_baseline_missing_fraction=args.max_baseline_missing_fraction)
                         if trial_data is not None:
                             ts, feat = trial_data
                             # accumulate timeseries for block-level averaging
                             if ts is not None and not ts.empty:
+                                # Merge congruency info from stroop_trials if available
+                                if stroop_trials is not None and 'congruent' in stroop_trials.columns:
+                                        congruency_data = stroop_trials[['trial', 'congruent']].copy()
+                                        ts = ts.merge(congruency_data, on='trial', how='left')
                                 block_timeseries.append(ts)
                             # feature rows
                             if feat is not None and not feat.empty:
@@ -688,8 +1013,16 @@ def main():
                         # block_csv = os.path.join(block_out_dir, f"{block}_timeseries_raw.csv")
                         # block_ts_df.to_csv(block_csv, index=False)
 
+                        block_out_dir = os.path.join(output_dir, 'timeseries_by_block', subject, session, block)
+                        os.makedirs(block_out_dir, exist_ok=True)
+                        block_ts_df.to_csv(os.path.join(block_out_dir, 'trial_timeseries.csv'), index=False)
+                        if feature_data:
+                            feature_df.to_csv(os.path.join(block_out_dir, 'trial_features.csv'), index=False)
+                        if not skip_individual_plots:
+                            plot_trial_baseline_comparison(block_ts_df, block_out_dir)
+
                         # append block-level timeseries to master list for experiment-level aggregation
-                        master_timeseries.append(block_ts_df)
+                        master_timeseries.append(block_ts_df[block_ts_df['trial_valid']].copy())
 
                 except Exception as e:
                     tb = sys.exc_info()[2]
@@ -787,8 +1120,22 @@ def main():
                         # Contrast: taVNS - sham (by subject, then mean+SEM)
                         # ---------------------------------------
                         try:
-                            # Build wide condition table per subject/time
-                            wide = subject_mean.pivot_table(index=['id', 'time'], columns='condition', values='val')
+                            # Build contrast data restricted to congruent/incongruent cue trials when available
+                            contrast_source = None
+                            if 'congruency' in sig_df.columns and sig_df['congruency'].notna().any():
+                                # keep only congruent/incongruent and cue events
+                                cs = sig_df[sig_df['congruency'].isin(['congruent', 'incongruent'])]
+                                if 'event_type' in cs.columns:
+                                    cs = cs[cs['event_type'] == 'cue']
+                                if not cs.empty:
+                                    contrast_source = cs.groupby(['id', 'condition', 'time'])['value'].mean().reset_index().rename(columns={'value': 'val'})
+
+                            # fallback to subject_mean (per-event) if no congruency info
+                            if contrast_source is None or contrast_source.empty:
+                                contrast_source = subject_mean[['id', 'condition', 'time', 'val']]
+
+                            # Build wide condition table per subject/time from contrast_source
+                            wide = contrast_source.pivot_table(index=['id', 'time'], columns='condition', values='val')
                             # Ensure both conditions are present
                             if {'taVNS', 'sham'}.issubset(set(wide.columns)):
                                 wide = wide.reset_index()
@@ -898,9 +1245,60 @@ def main():
                                 indiv_plotfile = os.path.join(indiv_dir, f"{exp}_{ev}_{sig}_{sid}.svg")
                                 plt.savefig(indiv_plotfile, dpi=300)
                                 plt.close()
-                # ---------------------------------------
-                # SCWT congruency contrast: (incongruent - congruent) per condition
-                # ---------------------------------------
+                
+                # -----------------------------------------------
+                # Experiment-level congruency contrast plots
+                # (incongruent - congruent) for cue events ONLY with correct responses
+                # -----------------------------------------------
+                try:
+                    # For experiments with congruency info (e.g., SCWT, StroopSquared)
+                    if 'congruency' in exp_df.columns and exp_df['congruency'].notna().any():
+                        # Filter to cue events with correct responses only
+                        cue_df = exp_df[
+                            (exp_df['event_type'] == 'cue') & 
+                            (exp_df['correctness'] == 'correct')
+                        ]
+                        
+                        if not cue_df.empty and ('congruent' in cue_df['congruency'].values and 'incongruent' in cue_df['congruency'].values):
+                            # Process by signal type
+                            for sig in cue_df['signal_type'].dropna().unique():
+                                sig_df = cue_df[cue_df['signal_type'] == sig]
+                                
+                                # Per-subject/condition/time means by congruency
+                                cong_means = sig_df.groupby(['id', 'condition', 'congruency', 'time'])['value'].mean().reset_index()
+                                
+                                # Pivot to separate congruent/incongruent columns
+                                cong_wide = cong_means.pivot_table(
+                                    index=['id', 'condition', 'time'],
+                                    columns='congruency',
+                                    values='value'
+                                ).reset_index()
+                                
+                                if 'congruent' in cong_wide.columns and 'incongruent' in cong_wide.columns:
+                                    cong_wide['contrast'] = cong_wide['incongruent'] - cong_wide['congruent']
+                                    cong_wide = cong_wide.dropna(subset=['contrast'])
+                                    
+                                    if not cong_wide.empty:
+                                        # Create output directory
+                                        cong_dir = os.path.join(exp_out_dir, 'cue_congruency_contrast')
+                                        os.makedirs(cong_dir, exist_ok=True)
+                                        
+                                        # Plot congruency contrast
+                                        plotfile = os.path.join(cong_dir, f"{exp}_cue_{sig}_congruency_contrast.svg")
+                                        _plot_congruency_contrast(
+                                            subject_contrast=cong_wide[['id', 'condition', 'time', 'contrast']],
+                                            condition_colors=condition_colors,
+                                            y_label=f"{args.baseline_correct_method} (incongruent - congruent)",
+                                            title=f"{exp} : Cue Event : {sig} : Congruency Contrast (correct responses only)",
+                                            output_path=plotfile,
+                                        )
+                except Exception as e:
+                    # Keep pipeline robust; congruency contrasts are optional
+                    pass
+                
+                # -----------------------------------------------
+                # Original SCWT congruency contrast (commented)
+                # -----------------------------------------------
                 # if str(exp).upper() == 'SCWT':
                 #     cong_dir = os.path.join(exp_out_dir, 'congruency_contrast')
                 #     os.makedirs(cong_dir, exist_ok=True)
@@ -993,6 +1391,7 @@ def main():
             os.makedirs(metrics_dir, exist_ok=True)
             metrics_csv = os.path.join(metrics_dir, 'timeseries_metrics.csv')
             pd.DataFrame(all_metrics_rows).to_csv(metrics_csv, index=False)
+            
     except Exception:
         # don't crash after main; print traceback for debugging
         print("Error computing experiment-level overlays:")

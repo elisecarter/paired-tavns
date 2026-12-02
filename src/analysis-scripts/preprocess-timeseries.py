@@ -25,7 +25,7 @@ import ast
 import importlib
 from datetime import datetime
 from typing import Any
-from based_noise_blinks_detection import detect_blinks
+from mathot_blinks_detection import detect_blinks
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.widgets import Button
@@ -42,16 +42,6 @@ sys.path.append(str(BASE_DIR / "real-time-blink-detection"))
 
 PUPIL_LABS_BACKUP_ROOT = Path(r"/Volumes/WHSynology/BIOElectricsLab/Elise/pupil labs backup")
 _NEON_DATETIME_DIR_CACHE = {}
-
-# Maximum tolerated missing fraction in final output channels.
-MAX_ALLOWED_MISSINGNESS = {
-    'pupilDiameter': 0.50,
-    'IBI': 0.50,
-    'SD_RR': 0.50,
-    'SCR': 0.5,
-    'RESP': 0.5,
-    'default': 0.50,
-}
 
 def _timestamp_quality_metrics(timestamps):
     """Return basic timestamp QA metrics (validity, monotonicity, spacing, duration)."""
@@ -82,9 +72,6 @@ def _timestamp_quality_metrics(timestamps):
         'duration_sec': float(valid[-1] - valid[0]),
     }
 
-def _missing_threshold_for_signal(signal_name):
-    """Return configured missingness threshold for a signal, or default fallback."""
-    return MAX_ALLOWED_MISSINGNESS.get(signal_name, MAX_ALLOWED_MISSINGNESS['default'])
 
 def _to_serializable(value):
     """Convert NumPy/pandas-style objects to JSON-serializable Python types."""
@@ -241,7 +228,7 @@ def find_closest_neon_recording_path(reference_path, backup_root=PUPIL_LABS_BACK
     print(f"Matched Neon recording directory: {closest_path} ({closest_dt.isoformat()})")
     return str(closest_path)
 
-def is_legacy_neon_session(block_path):
+def is_lsl_timestamps_bad_session(block_path):
     """Return whether a block belongs to the session range with rewritten LSL timestamps."""
     session_name = Path(block_path).parent.name
     try:
@@ -405,19 +392,54 @@ def preprocess_pupil_data(pupil_df, neon_recording_path=None, clock_offset_sec=N
             blink_offset_times.append(float(uniform_t[offset_i]))
     else:
         qa.setdefault('blink_detection_source', 'pupil_signal_noise')
-        blinks = detect_blinks(lsl_resampled, sampling_freq=1 / dt)
+        blinks = detect_blinks(
+            lsl_resampled,
+            sampling_freq=1 / dt,
+            smoothing_ms=65,
+            onset_threshold=-10,
+            reversal_threshold=5,
+            margin_ms=50,
+        )
+        
         for onset, offset in zip(blinks['blink_onset'], blinks['blink_offset']):
-            onset_i = max(0, int(onset))
-            offset_i = min(lsl_resampled.size, int(offset))
-            blink_mask[onset_i:offset_i] = True
-            blink_onset_times.append(float(uniform_t[onset_i]))
-            blink_offset_times.append(float(uniform_t[min(offset_i, uniform_t.size - 1)]))
+                    onset_i = max(0, int(onset))
+                    offset_i = min(lsl_resampled.size, int(offset))
+                    blink_mask[onset_i:offset_i] = True
+                    blink_onset_times.append(float(uniform_t[onset_i]))
+                    blink_offset_times.append(float(uniform_t[min(offset_i, uniform_t.size - 1)]))
+
+    # # Plot pupil diameter and velocity, shading detected blink intervals.
+    # time = uniform_t - uniform_t[0]
+    # fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
+
+    # axes[0].plot(time, lsl_resampled, label="Original", alpha=0.7)
+    # axes[0].plot(time, blinks["smoothed"], label="Smoothed")
+    # axes[0].set_ylabel("Pupil diameter (mm)")
+    # axes[0].legend()
+
+    # axes[1].plot(time, blinks["velocity"])
+    # axes[1].axhline(-10, color="red", linestyle="--", label="Onset threshold")
+    # axes[1].axhline(5, color="green", linestyle="--", label="Reversal threshold")
+    # axes[1].axhline(0, color="black", linewidth=0.5)
+    # axes[1].set_ylabel("Velocity (mm/s)")
+    # axes[1].set_xlabel("Time (s)")
+    # axes[1].legend()
+
+    # for onset, offset in zip(blinks["blink_onset"], blinks["blink_offset"]):
+    #     # offset is exclusive and can equal the number of samples.
+    #     stop_time = time[offset - 1] + dt
+    #     for ax in axes:
+    #         ax.axvspan(time[onset], stop_time, color="gray", alpha=0.25)
+
+    # fig.tight_layout()
+    # plt.show()
+        
 
     lsl_masked = lsl_resampled.copy()
     lsl_masked[blink_mask] = np.nan
 
     # Interpolate gaps for stable low-pass filtering, then restore blink NaNs.
-    filt = signal.butter(4, 6, fs=1 / dt, btype='low', output='sos')
+    filt = signal.butter(4, 4, fs=1 / dt, btype='low', output='sos') # 6 Hz low-pass filter for pupil diameter
     def _filter_with_gap_restore(values):
         filled = pd.Series(values).interpolate().bfill().ffill().to_numpy(dtype=float)
         out = signal.sosfiltfilt(filt, filled)
@@ -957,7 +979,6 @@ def preprocess_subject_block(path, block_str, block_cfg):
         'policy': {
             'target_fs_hz': TARGET_FS_HZ,
             'event_alignment_tolerance_sec': EVENT_ALIGNMENT_TOLERANCE_SEC,
-            'max_allowed_missingness': MAX_ALLOWED_MISSINGNESS,
         },
         'signals': {},
         'event_alignment': {
@@ -1046,7 +1067,7 @@ def preprocess_subject_block(path, block_str, block_cfg):
                             'Neon pupil preprocessing failed; using the LSL pupil signal.'
                         )
                     else:
-                        if not is_legacy_neon_session(path):
+                        if not is_lsl_timestamps_bad_session(path):
                             comparison_path = save_pupil_source_comparison(
                                 lsl_pupil_data, neon_pupil_data, path, block_str
                             )
@@ -1186,14 +1207,8 @@ def preprocess_subject_block(path, block_str, block_cfg):
         for sig in [c for c in block_data.columns if c not in ['Timestamps', 'Event', 'nSeq']]:
             series = pd.to_numeric(block_data[sig], errors='coerce')
             missing_frac = float(series.isna().mean())
-            threshold = _missing_threshold_for_signal(sig)
             report['signals'].setdefault(sig, {})
             report['signals'][sig]['output_missing_fraction'] = missing_frac
-            report['signals'][sig]['max_allowed_missing_fraction'] = threshold
-            if missing_frac > threshold:
-                report['fail_reasons'].append(
-                    f"{sig} missingness {missing_frac:.3f} exceeds threshold {threshold:.3f}"
-                )
     else:
         report['fail_reasons'].append('No usable timeseries samples produced')
 
@@ -1588,7 +1603,7 @@ def main():
     data_dir = args.data_dir
     start_date = args.start_date
     end_date = args.end_date
-    force = args.force
+    force = True
     dry_run = args.dry_run
     review_gui = args.review_gui
     

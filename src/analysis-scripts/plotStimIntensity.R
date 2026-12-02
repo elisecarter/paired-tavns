@@ -13,7 +13,7 @@ suppressPackageStartupMessages({
 
 
 # color palette
-condition_colors <- c("#6dc8bf", "#f15a22")
+condition_colors <- c("#858585", "#5252ff")
 names(condition_colors) <- c("sham", "taVNS")
 
 
@@ -176,7 +176,7 @@ make_plot_df <- function(data, value_col) {
         mutate(condition = factor(.data$condition, levels = c("sham", "taVNS")))
 }
 
-plot_paired <- function(data, y_col, y_label, y_limits, output_file, discrete_x = FALSE) {
+plot_paired <- function(data, y_col, y_label, y_limits, discrete_x = FALSE) {
     df_plot <- make_plot_df(data, y_col)
 
     if (nrow(df_plot) == 0) {
@@ -248,16 +248,81 @@ plot_paired <- function(data, y_col, y_label, y_limits, output_file, discrete_x 
     }
 
     print(p)
-    ggsave(output_file, p, width = 3, height = 4, dpi = 300)
-    cat("Saved plot: ", output_file, "\n", sep = "")
 }
 
+# --- SPAGHETTI PLOTS WITH SEM ---
+plot_spaghetti_paired <- function(data, y_col, y_label) {
+    df_plot <- make_plot_df(data, y_col)
+
+    if (nrow(df_plot) == 0) {
+        message(paste0("No paired data for ", y_col, "; skipping spaghetti plot."))
+        return(NULL)
+    }
+
+    paired_vals <- df_plot %>%
+        select(.data$participant, .data$condition, value = .data[[y_col]]) %>%
+        group_by(.data$participant) %>%
+        summarize(
+            sham = .data$value[.data$condition == "sham"][1],
+            taVNS = .data$value[.data$condition == "taVNS"][1],
+            .groups = "drop"
+        ) %>%
+        filter(!is.na(.data$sham) & !is.na(.data$taVNS))
+
+    # Perform paired t-test
+    test_res <- tryCatch(
+        t.test(paired_vals$taVNS, paired_vals$sham, paired = TRUE),
+        error = function(e) NULL
+    )
+    p_val_txt <- if (is.null(test_res)) "NA" else format.pval(test_res$p.value, digits = 3, eps = 0.001)
+
+    # Calculate means and SEM for the group
+    group_means <- df_plot %>%
+        group_by(.data$condition) %>%
+        summarize(
+            n = sum(!is.na(.data[[y_col]])),
+            mean_value = mean(.data[[y_col]], na.rm = TRUE),
+            sd_value = sd(.data[[y_col]], na.rm = TRUE),
+            sem = .data$sd_value / sqrt(.data$n),
+            .groups = "drop"
+        )
+
+    p <- ggplot(df_plot, aes(x = .data$condition, y = .data[[y_col]])) +
+        # Individual participant lines
+        geom_line(aes(group = .data$participant), color = "gray70", alpha = 0.6) +
+        # Group average line
+        geom_line(data = group_means, aes(x = .data$condition, y = .data$mean_value, group = 1), 
+                  linewidth = 1.2, color = "black") +
+        # group average points
+        geom_point(data = group_means, aes(x = .data$condition, y = .data$mean_value, color = .data$condition), shape = 3, size = 1) +
+        # Error bars for SEM
+        geom_errorbar(data = group_means, aes(x = .data$condition, y = .data$mean_value, 
+                                              ymin = .data$mean_value - .data$sem, 
+                                              ymax = .data$mean_value + .data$sem, 
+                                              color = .data$condition), 
+                      width = 0.1, linewidth = 1) +
+        scale_color_manual(values = condition_colors) +
+        labs(
+            title = paste0("p = ", p_val_txt),
+            x = "Condition",
+            y = y_label
+        ) +
+        theme_classic(base_size = 12) +
+        theme(legend.position = "none", plot.title = element_text(hjust = 0.5, face = "bold"))
+
+    print(p)
+}
+# ----------------------------------------
+
+# Open PDF device for all plots
+pdf("all_calibration_plots.pdf", width = 7.5/4, height = 10/4)
+
+# 150% PT Histograms
 plot_paired(
     data = df_150,
     y_col = "current_mA",
     y_label = "Current (mA)",
     y_limits = c(0, 5),
-    output_file = "plotStimIntensity_150PT.png",
     discrete_x = FALSE
 )
 
@@ -266,17 +331,31 @@ plot_paired(
     y_col = "perceived_rating",
     y_label = "Perceived Rating",
     y_limits = c(0, 10),
-    output_file = "plotStimPerceivedRating_150PT.png",
     discrete_x = TRUE
 )
 
+# --- 150% PT Spaghetti Plots ---
+plot_spaghetti_paired(
+    data = df_150,
+    y_col = "current_mA",
+    y_label = "Current (mA)"
+)
+
+plot_spaghetti_paired(
+    data = df_150,
+    y_col = "perceived_rating",
+    y_label = "Perceived Rating"
+)
+# -------------------------------
+
+
 if (nrow(df_125) > 0) {
+    # 125% PT Histograms
     plot_paired(
         data = df_125,
         y_col = "current_mA",
         y_label = "Current (mA)",
         y_limits = c(0, 5),
-        output_file = "plotStimIntensity_125PT.png",
         discrete_x = FALSE
     )
 
@@ -285,11 +364,25 @@ if (nrow(df_125) > 0) {
         y_col = "perceived_rating",
         y_label = "Perceived Rating",
         y_limits = c(0, 10),
-        output_file = "plotStimPerceivedRating_125PT.png",
         discrete_x = TRUE
     )
+    
+    # --- 125% PT Spaghetti Plots ---
+    plot_spaghetti_paired(
+        data = df_125,
+        y_col = "current_mA",
+        y_label = "Current (mA)"
+    )
+    
+    plot_spaghetti_paired(
+        data = df_125,
+        y_col = "perceived_rating",
+        y_label = "Perceived Rating"
+    )
+    # -------------------------------
+    
 } else {
-    message("No usable 125% PT calibration values found; skipping 125% histograms.")
+    message("No usable 125% PT calibration values found; skipping 125% histograms and spaghetti plots.")
 }
 
 df_line <- df_all %>%
@@ -314,8 +407,6 @@ p_line <- ggplot(df_line, aes(x = .data$current_mA, y = .data$perceived_rating, 
     theme_classic(base_size = 12)
 
 print(p_line)
-ggsave("plotCurrentVsPerceived_byCondition.png", p_line, width = 4, height = 3, dpi = 300)
-cat("Saved plot: plotCurrentVsPerceived_byCondition.png\n")
 
 df_percent <- df_all %>%
     filter(!is.na(.data$perceived_rating), !is.na(.data$percentage)) %>%
@@ -357,7 +448,17 @@ p_percent <- ggplot() +
         alpha = 0.25,
         linewidth = 0.6
     ) +
-
+    # Added SEM error bars for percentages
+    geom_errorbar(
+        data = percent_summary,
+        aes(
+            x = .data$percentage_num,
+            ymin = .data$mean_perceived_rating - .data$se,
+            ymax = .data$mean_perceived_rating + .data$se,
+            color = .data$condition
+        ),
+        width = 2, linewidth = 0.8
+    ) +
     geom_line(
         data = percent_summary,
         aes(x = .data$percentage_num, y = .data$mean_perceived_rating, color = .data$condition, group = .data$condition),
@@ -377,8 +478,7 @@ p_percent <- ggplot() +
     guides(fill = "none")
 
 print(p_percent)
-ggsave("plotPerceivedRating_byPercent.png", p_percent, width = 4, height = 3, dpi = 300)
-cat("Saved plot: plotPerceivedRating_byPercent.png\n")
+
 
 df_current_percent <- df_all %>%
     filter(!is.na(.data$current_mA), !is.na(.data$percentage)) %>%
@@ -420,6 +520,17 @@ p_current_percent <- ggplot() +
         alpha = 0.25,
         linewidth = 0.6
     ) +
+    # Added SEM error bars for current by percentages
+    geom_errorbar(
+        data = current_percent_summary,
+        aes(
+            x = .data$percentage_num,
+            ymin = .data$mean_current_mA - .data$se,
+            ymax = .data$mean_current_mA + .data$se,
+            color = .data$condition
+        ),
+        width = 2, linewidth = 0.8
+    ) +
     geom_line(
         data = current_percent_summary,
         aes(x = .data$percentage_num, y = .data$mean_current_mA, color = .data$condition, group = .data$condition),
@@ -438,5 +549,7 @@ p_current_percent <- ggplot() +
     guides(fill = "none")
 
 print(p_current_percent)
-ggsave("plotCurrent_byPercent.png", p_current_percent, width = 4, height = 3, dpi = 300)
-cat("Saved plot: plotCurrent_byPercent.png\n")
+
+# Close the PDF device
+dev.off()
+cat("\nAll plots saved successfully to all_calibration_plots.pdf\n")
